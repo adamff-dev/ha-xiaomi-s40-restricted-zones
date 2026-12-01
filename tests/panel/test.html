@@ -6,7 +6,7 @@
 <pre id="result" style="position:fixed;left:0;top:0;opacity:0"></pre>
 <script src="../../www/s40-zones-panel.js"></script>
 <script>
-const robot = { current: 1, maps: { 1: null, 2: null } };
+const robot = { current: 1, status: 9, names: {}, tempIds: [], maps: { 1: null, 2: null } };
 const map1 = {
   areas: [
     {id:0,attr:0,pts:[-1836,835,-1836,-240,-1336,-240,-1336,835]},
@@ -19,7 +19,10 @@ const map1 = {
 robot.maps[1] = map1;
 robot.maps[2] = { areas: [{id:0,attr:0,pts:[1000,1000,1000,0,2000,0,2000,1000]}], walls: [] };
 const snap = () => ({ ok: true, areas: robot.maps[robot.current].areas, walls: robot.maps[robot.current].walls, ts: '2026-12-01 18:50:00',
-  map: { current: robot.current, maps: [{id:1,name:'',temp:false,current:robot.current===1},{id:2,name:'Planta alta',temp:false,current:robot.current===2}] } });
+  status: robot.status,
+  map: { current: robot.current,
+    maps: Object.keys(robot.maps).map(Number).filter(i => !robot.tempIds.includes(i)).map(i => ({ id: i, name: robot.names[i] ?? (i === 2 ? 'Planta alta' : ''), temp: false, current: robot.current === i })),
+    temp: robot.tempIds.map(i => ({ id: i, name: robot.names[i] ?? '', temp: true, current: robot.current === i })) } });
 const calls = [];
 const hass = { connection: { async sendMessagePromise(msg) {
   calls.push(msg.service);
@@ -32,6 +35,19 @@ const hass = { connection: { async sendMessagePromise(msg) {
       return { context: {}, response: { stdout: JSON.stringify(e) + '\n', stderr: '', returncode: 1 } };
     }
     robot.maps[robot.current].areas = payload.areas; robot.maps[robot.current].walls = payload.walls;
+  }
+  if (msg.service === 's40_zones_map') {
+    const d = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(msg.service_data.payload), c => c.charCodeAt(0))));
+    window.__mapOps = (window.__mapOps || []).concat(d.op);
+    if (d.op === 'build_start') { robot.status = 10; robot.maps[254] = { areas: [], walls: [] }; robot.tempIds = [254]; robot.current = 254; }
+    if (d.op === 'build_pause') robot.status = 18;
+    if (d.op === 'build_continue') robot.status = 10;
+    if (d.op === 'build_stop') robot.status = 9;
+    if (d.op === 'save') robot.tempIds = [];
+    if (d.op === 'rename') robot.names[d.map_id] = d.name;
+    if (d.op === 'delete') { delete robot.maps[d.map_id]; robot.tempIds = robot.tempIds.filter(i => i !== d.map_id); if (robot.current === d.map_id) robot.current = 1; }
+    const body = { ...snap(), verified: true, backup: d.op === 'delete' ? 'z.json' : null };
+    return { context: {}, response: { stdout: JSON.stringify(body) + '\n', stderr: '', returncode: 0 } };
   }
   if (msg.service === 's40_zones_switch') {
     window.__switchCalls = (window.__switchCalls || 0) + 1;
@@ -116,6 +132,36 @@ async function dragWorld(from, to) {
   panel._discard();
   await panel._checkMap();
   R.checkMapClean = { loaded: panel.loadedMapId, items: panel.items.length, status: panel.$('status').textContent };
+  // ───── gestión de mapas ─────
+  panel._discard(); robot.current = 1; await panel._reload(true);
+  const mapsText = () => panel.$('maps').textContent.replace(/\s+/g, ' ').trim();
+  const click = (op, id) => { const b = panel.shadowRoot.querySelector(`[data-mapop="${op}"]` + (id == null ? '' : `[data-id="${id}"]`)); if (!b) return false; if (b.disabled) return 'disabled'; b.click(); return true; };
+  const idle = () => sleep(60);
+  window.confirm = () => true;
+  R.mapsUi = { text: mapsText(), createEnabled: !panel.shadowRoot.querySelector('[data-mapop="build_start"]').disabled };
+  // cancelar el aviso no envía nada
+  window.confirm = () => false; click('build_start'); await idle();
+  R.createCancelled = { ops: window.__mapOps || [] };
+  window.confirm = () => true; click('build_start'); await idle(); await sleep(50);
+  R.building = { status: panel.status, text: mapsText(), polling: !!panel._poll, createBtn: !!panel.shadowRoot.querySelector('[data-mapop="build_start"]'), pauseBtn: !!panel.shadowRoot.querySelector('[data-mapop="build_pause"]') };
+  click('build_pause'); await idle(); R.paused = { status: panel.status };
+  click('build_continue'); await idle(); R.continued = { status: panel.status };
+  click('build_stop'); await idle(); R.stopped = { status: panel.status, polling: !!panel._poll, hasSave: !!panel.shadowRoot.querySelector('[data-mapop="save"]'), createDisabled: click('build_start') === 'disabled' };
+  window.prompt = () => 'Planta baja'; click('rename', 254); await idle();
+  R.renamed = { text: mapsText() };
+  click('save', 254); await idle();
+  R.saved = { temp: panel.map.temp.length, ids: panel.map.maps.map(m => m.id) };
+  // eliminar: pide escribir ELIMINAR
+  window.prompt = () => 'eliminar'; const nBefore = panel.map.maps.length; click('delete', 254); await idle();
+  R.deleteWrongWord = { removed: panel.map.maps.length < nBefore, status: panel.$('status').textContent };
+  window.prompt = () => 'ELIMINAR'; click('delete', 254); await idle();
+  R.deleted = { ids: panel.map.maps.map(m => m.id), status: panel.$('status').textContent };
+  // con cambios pendientes no se gestionan mapas
+  panel.sel = panel.items[0]; panel._delete(); const ops0 = (window.__mapOps || []).length; click('rename', 1); await idle();
+  R.mapOpBlockedWhenDirty = { sent: (window.__mapOps || []).length - ops0, status: panel.$('status').textContent }; panel._discard();
+  // el robot no parado: botones deshabilitados
+  robot.status = 4; await panel._reload(true); await panel._checkMap();
+  R.disabledWhileCleaning = { delete: click('delete', 1) === 'disabled', create: click('build_start') === 'disabled' };
   document.getElementById('result').textContent = JSON.stringify(R, null, 1);
   document.title = 'DONE';
 })().catch(e => { document.getElementById('result').textContent = 'ERROR ' + e.stack; document.title = 'DONE'; });

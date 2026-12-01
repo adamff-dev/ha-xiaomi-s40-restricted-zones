@@ -5,6 +5,8 @@ Uso (dentro del contenedor de Home Assistant):
     python3 /config/scripts/s40_zones.py get
     python3 /config/scripts/s40_zones.py set <JSON en base64>      # {"map_id": N, "areas": [...], "walls": [...]}
     python3 /config/scripts/s40_zones.py switch <map_id>           # cambia la planta (mapa) activa
+    python3 /config/scripts/s40_zones.py map <JSON en base64>      # {"op": build_start|build_pause|build_continue|
+                                                                   #  build_stop|save|rename|delete, "map_id": N, "name": "…"}
 
 Siempre imprime una única línea JSON por stdout: {"ok": true, ...} o {"ok": false, "error": ...}.
 No usa la nube: el token se lee de la caché local de xiaomi_miot.
@@ -36,9 +38,14 @@ PIID_MAP_MGMT = 5
 PIID_MAP_ID = 6
 AID_SET_MAP = 3
 SWITCH_OK_STATUS = {1: "Idle", 2: "Charging", 9: "Charged"}
+BUILDING_STATUS = {10: "BuildingMap", 18: "MappingPause", 21: "GoChargeBuildingMap"}
+SIID_MAP_ACTIONS = {"delete": 2, "save": 4, "rename": 6}
+AID_START_BUILD, AID_CONTINUE_BUILD, AID_STOP_BUILD, AID_PAUSE_BUILD = 17, 33, 34, 35
+MAP_VERIFY_WAIT_S = float(os.environ.get("S40_MAP_WAIT_S", "20"))
 LIMIT_MM = 200000  # ±200 m: solo para descartar basura evidente
 MAX_ITEMS = 32
-SWITCH_WAIT_S = 20
+SWITCH_WAIT_S = float(os.environ.get("S40_SWITCH_WAIT_S", "12"))  # espera por formato de orden
+POLL_S = 2 if SWITCH_WAIT_S >= 6 else 0.5
 
 
 def out(obj):
@@ -102,7 +109,7 @@ def read_maps(dev):
     """Devuelve {"current": id|None, "maps": [{id, name, temp, current}]}. Ignora mapas temporales."""
     r = call(dev, "get_properties", [{"siid": SIID_MAP, "piid": PIID_MAP_MGMT}])
     if not r or r[0].get("code") != 0:
-        return {"current": None, "maps": []}
+        return {"current": None, "maps": [], "temp": []}
     try:
         arr = json.loads(r[0].get("value") or "{}").get("map_array", [])
     except ValueError:
@@ -113,7 +120,11 @@ def read_maps(dev):
         if m.get("map_id") is not None
     ]
     cur = next((m["id"] for m in maps if m["current"]), None)
-    return {"current": cur, "maps": [m for m in maps if not m["temp"]]}
+    return {
+        "current": cur,
+        "maps": [m for m in maps if not m["temp"]],
+        "temp": [m for m in maps if m["temp"]],  # mapas sin guardar (p. ej. recién construidos)
+    }
 
 
 def parse(raw_areas, raw_walls):
@@ -180,7 +191,7 @@ def snapshot(dev):
     ra, rw = read_raw(dev)
     areas, walls = parse(ra, rw)
     m = read_maps(dev)
-    return {"areas": areas, "walls": walls, "map": m, "ts": time.strftime("%F %T")}
+    return {"areas": areas, "walls": walls, "map": m, "status": read_status(dev), "ts": time.strftime("%F %T")}
 
 
 def do_get():
@@ -240,23 +251,113 @@ def do_switch(arg):
         raise Refuse("robot_busy", f"El robot no está parado en la base (estado {status}). Espera a que termine y vuelve a intentarlo.")
 
     did = getattr(dev, "_s40_did", "") or "s40"
+    # En el robot real el formato [{"piid":N,"value":V}] funciona; el formato simple [V] devuelve code 0 pero
+    # NO hace nada. Por eso se verifica siempre el resultado leyendo el mapa activo, y se prueba el otro formato
+    # si el primero fue aceptado sin efecto.
     sent = None
-    for form in ([target], [{"piid": PIID_MAP_ID, "value": target}]):
+    for form in ([{"piid": PIID_MAP_ID, "value": target}], [target]):
         try:
-            r = call(dev, "action", {"did": did, "siid": SIID_MAP, "aiid": AID_SET_MAP, "in": form}, tries=1)
-            sent = r
+            sent = call(dev, "action", {"did": did, "siid": SIID_MAP, "aiid": AID_SET_MAP, "in": form}, tries=1)
         except RuntimeError as ex:
             sent = {"code": None, "error": str(ex)}
         if not (isinstance(sent, dict) and sent.get("code") == 0):
-            continue  # el robot rechazó este formato de la orden: se prueba el otro enseguida
-        # orden aceptada: esperar a que el mapa activo cambie
+            continue  # rechazado: se prueba el otro formato enseguida
         t0 = time.time()
         while time.time() - t0 < SWITCH_WAIT_S:
-            time.sleep(2)
+            time.sleep(POLL_S)
             if read_maps(dev)["current"] == target:
                 out({"ok": True, "switched": True, **snapshot(dev)})
-        break  # aceptada pero sin efecto: no se insiste con otro formato
-    raise Refuse("switch_failed", f"El robot no cambió al mapa {target} (respuesta: {json.dumps(sent)[:200]}). No se ha modificado nada.")
+    raise Refuse("switch_failed", f"El robot no cambió al mapa {target} (última respuesta: {json.dumps(sent)[:200]}). No se ha modificado nada.")
+
+
+def action_piid(dev, siid, aiid, piid=None, value=None):
+    """Llama a una acción MIOT local. Con parámetro usa [{"piid":N,"value":V}] (el formato simple [V] devuelve
+    code 0 sin hacer nada en este robot). Devuelve True si el robot aceptó la orden (code 0)."""
+    did = getattr(dev, "_s40_did", "") or "s40"
+    inp = [] if piid is None else [{"piid": piid, "value": value}]
+    r = call(dev, "action", {"did": did, "siid": siid, "aiid": aiid, "in": inp}, tries=1)
+    return isinstance(r, dict) and r.get("code") == 0
+
+
+def wait_for(cond, seconds=None):
+    t0 = time.time()
+    seconds = MAP_VERIFY_WAIT_S if seconds is None else seconds
+    while time.time() - t0 < seconds:
+        if cond():
+            return True
+        time.sleep(POLL_S)
+    return cond()
+
+
+def do_map(b64):
+    if not re.fullmatch(r"[A-Za-z0-9+/=]{4,4000}", b64 or ""):
+        raise ValueError("payload no válido")
+    data = json.loads(base64.b64decode(b64).decode("utf-8"))
+    op = data.get("op")
+    dev = connect()
+    maps = read_maps(dev)
+    status = read_status(dev)
+    ids = [m["id"] for m in maps["maps"] + maps["temp"]]
+
+    def need_parked():
+        if status not in SWITCH_OK_STATUS:
+            raise Refuse("robot_busy", f"El robot no está parado en la base (estado {status}). Espera a que termine.")
+
+    def need_map():
+        mid = data.get("map_id")
+        if isinstance(mid, bool) or not isinstance(mid, int) or mid not in ids:
+            raise Refuse("unknown_map", f"El mapa {mid} no está en la lista de mapas del robot.")
+        return mid
+
+    if op == "build_start":
+        need_parked()
+        if maps["temp"]:
+            raise Refuse("temp_exists", "Ya hay un mapa sin guardar: guárdalo o elimínalo antes de crear otro.")
+        if not action_piid(dev, SIID, AID_START_BUILD):
+            raise RuntimeError("El robot rechazó empezar a construir el mapa")
+        ok = wait_for(lambda: read_status(dev) in BUILDING_STATUS)
+        out({"ok": ok, "verified": ok, "error": None if ok else "El robot aceptó la orden pero no empezó a construir el mapa", **snapshot(dev)})
+    elif op in ("build_pause", "build_continue", "build_stop"):
+        if status not in BUILDING_STATUS:
+            raise Refuse("not_building", f"El robot no está construyendo un mapa (estado {status}).")
+        aid = {"build_pause": AID_PAUSE_BUILD, "build_continue": AID_CONTINUE_BUILD, "build_stop": AID_STOP_BUILD}[op]
+        if not action_piid(dev, SIID, aid):
+            raise RuntimeError("El robot rechazó la orden")
+        want = {"build_pause": {18}, "build_continue": {10}, "build_stop": {21, 6, 2, 9, 1}}[op]
+        ok = wait_for(lambda: read_status(dev) in want)
+        out({"ok": ok, "verified": ok, "error": None if ok else "El robot aceptó la orden pero el estado no cambió como se esperaba", **snapshot(dev)})
+    elif op == "save":
+        need_parked()
+        if not maps["temp"]:
+            raise Refuse("no_temp", "No hay ningún mapa sin guardar.")
+        n0 = len(maps["temp"])
+        if not action_piid(dev, SIID_MAP, SIID_MAP_ACTIONS["save"]):
+            raise RuntimeError("El robot rechazó guardar el mapa")
+        ok = wait_for(lambda: len(read_maps(dev)["temp"]) < n0)
+        out({"ok": ok, "verified": ok, "error": None if ok else "El robot aceptó guardar pero el mapa sigue sin guardar", **snapshot(dev)})
+    elif op == "rename":
+        need_parked()
+        mid = need_map()
+        name = data.get("name")
+        if not isinstance(name, str) or not (1 <= len(name) <= 32) or any(ord(c) < 32 for c in name):
+            raise ValueError("el nombre debe tener entre 1 y 32 caracteres")
+        payload = json.dumps({"map_id": mid, "map_name": name}, ensure_ascii=False)
+        if not action_piid(dev, SIID_MAP, SIID_MAP_ACTIONS["rename"], 8, payload):
+            raise RuntimeError("El robot rechazó el cambio de nombre")
+        ok = wait_for(lambda: any(m["id"] == mid and m["name"] == name for m in read_maps(dev)["maps"] + read_maps(dev)["temp"]))
+        out({"ok": ok, "verified": ok, "error": None if ok else "El robot aceptó el nombre pero no lo guardó", **snapshot(dev)})
+    elif op == "delete":
+        need_parked()
+        mid = need_map()
+        if len(maps["maps"]) <= 1 and mid in [m["id"] for m in maps["maps"]]:
+            raise Refuse("last_map", "No se elimina el único mapa guardado del robot.")
+        bk_name = backup(*read_raw(dev), maps["current"])  # zonas/paredes del mapa activo antes de borrar nada
+        if not action_piid(dev, SIID_MAP, SIID_MAP_ACTIONS["delete"], PIID_MAP_ID, mid):
+            raise RuntimeError("El robot rechazó eliminar el mapa")
+        ok = wait_for(lambda: mid not in [m["id"] for m in read_maps(dev)["maps"] + read_maps(dev)["temp"]])
+        out({"ok": ok, "verified": ok, "backup": bk_name, "error": None if ok else "El robot aceptó eliminar pero el mapa sigue en la lista", **snapshot(dev)})
+    else:
+        raise ValueError("operación no válida")
 
 
 def main():
@@ -268,8 +369,10 @@ def main():
             do_set(sys.argv[2] if len(sys.argv) > 2 else "")
         elif cmd == "switch":
             do_switch(sys.argv[2] if len(sys.argv) > 2 else "")
+        elif cmd == "map":
+            do_map(sys.argv[2] if len(sys.argv) > 2 else "")
         else:
-            out({"ok": False, "error": "uso: get | set <base64> | switch <map_id>"})
+            out({"ok": False, "error": "uso: get | set <base64> | switch <map_id> | map <base64>"})
     except SystemExit:
         raise
     except Refuse as ex:

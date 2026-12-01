@@ -5,7 +5,7 @@ tmp = tempfile.mkdtemp(prefix="s40test_")
 dev = os.path.join(tmp, "devices-1.json")
 json.dump({"data": {"devices": [{"name": "Xiaomi Robot Vacuum S40", "localip": "1.2.3.4", "token": "x" * 32, "did": "42"}]}}, open(dev, "w"))
 STATE = os.path.join(tmp, "state.json")
-env = dict(os.environ, STUB_STATE=STATE, S40_DEVICES_GLOB=dev, S40_BACKUP_DIR=os.path.join(tmp, "bk"),
+env = dict(os.environ, S40_SWITCH_WAIT_S="1", S40_MAP_WAIT_S="1", STUB_STATE=STATE, S40_DEVICES_GLOB=dev, S40_BACKUP_DIR=os.path.join(tmp, "bk"),
            PYTHONPATH=os.path.join(HERE, "stub"))
 
 
@@ -81,10 +81,57 @@ check("switch con basura se rechaza", not r6b["ok"], r6b)
 reset(switch_mode="piid")
 r7, _ = run("switch", "2")
 check("si rechaza el formato plano, usa el formato {piid,value}", r7["ok"] and r7["switched"], r7)
+# 6b) comportamiento real: el formato simple devuelve code 0 sin efecto; el {piid,value} funciona
+reset(switch_mode="ignore_plain")
+r7b, _ = run("switch", "2")
+check("formato real: {piid,value} cambia el mapa y se verifica", r7b["ok"] and r7b["switched"] and r7b["map"]["current"] == 2, r7b)
+# 6c) acepta con code 0 pero no hace nada con ningún formato: no se da por bueno
+reset(switch_mode="ignored")
+r7c, _ = run("switch", "2")
+check("aceptada sin efecto en todos los formatos -> switch_failed", (not r7c["ok"]) and r7c.get("code") == "switch_failed" and json.load(open(STATE))["current"] == 1, r7c)
 # 7) el robot rechaza siempre la orden
 reset(switch_mode="rejected")
 r8, _ = run("switch", "2")
 check("si rechaza todos los formatos falla sin tocar nada (switch_failed)", (not r8["ok"]) and r8.get("code") == "switch_failed" and json.load(open(STATE))["current"] == 1, r8)
+
+# ───── crear / guardar / nombrar / eliminar mapas ─────
+def mapop(**kw):
+    return run("map", b64(kw))
+
+reset(maps={"1": {"areas": [], "walls": []}})  # un solo mapa guardado
+r, _ = mapop(op="build_start")
+check("build_start: el robot pasa a construir y aparece un mapa temporal", r["ok"] and r["status"] == 10 and [m["id"] for m in r["map"]["temp"]] == [254], r)
+r, _ = mapop(op="build_start")
+check("build_start de nuevo se rechaza (robot ocupado)", (not r["ok"]) and r.get("code") == "robot_busy", r)
+r, _ = mapop(op="save")
+check("save mientras construye se rechaza", (not r["ok"]) and r.get("code") == "robot_busy", r)
+r, _ = mapop(op="build_pause");   check("build_pause -> estado 18", r["ok"] and r["status"] == 18, r)
+r, _ = mapop(op="build_continue"); check("build_continue -> estado 10", r["ok"] and r["status"] == 10, r)
+r, _ = mapop(op="build_stop");    check("build_stop -> el robot vuelve a la base (9)", r["ok"] and r["status"] == 9, r)
+r, _ = mapop(op="build_pause");   check("pausar sin construir se rechaza (not_building)", (not r["ok"]) and r.get("code") == "not_building", r)
+r, _ = mapop(op="build_start")
+check("build_start con un mapa sin guardar se rechaza (temp_exists)", (not r["ok"]) and r.get("code") == "temp_exists", r)
+r, _ = mapop(op="rename", map_id=254, name="Planta alta")
+check("rename del mapa temporal verifica el nombre", r["ok"] and r["verified"] and r["map"]["temp"][0]["name"] == "Planta alta", r)
+for bad in ("", "x" * 40, "a\nb"):
+    r, _ = mapop(op="rename", map_id=254, name=bad)
+    check("rename con nombre inválido %r se rechaza" % bad[:6], not r["ok"], r)
+r, _ = mapop(op="save")
+check("save: el mapa temporal pasa a guardado", r["ok"] and r["verified"] and not r["map"]["temp"] and sorted(m["id"] for m in r["map"]["maps"]) == [1, 254], r)
+r, _ = mapop(op="save")
+check("save sin mapa temporal se rechaza (no_temp)", (not r["ok"]) and r.get("code") == "no_temp", r)
+r, _ = mapop(op="delete", map_id=77)
+check("delete de un mapa que no existe se rechaza (unknown_map)", (not r["ok"]) and r.get("code") == "unknown_map", r)
+s = json.load(open(STATE)); s["status"] = 4; json.dump(s, open(STATE, "w"))
+r, _ = mapop(op="delete", map_id=254)
+check("delete con el robot limpiando se rechaza (robot_busy)", (not r["ok"]) and r.get("code") == "robot_busy" and "254" in json.load(open(STATE))["maps"], r)
+s["status"] = 9; json.dump(s, open(STATE, "w"))
+r, _ = mapop(op="delete", map_id=254)
+check("delete verifica que el mapa desaparece y guarda copia de zonas", r["ok"] and r["verified"] and [m["id"] for m in r["map"]["maps"]] == [1], r)
+r, _ = mapop(op="delete", map_id=1)
+check("delete del único mapa guardado se rechaza (last_map)", (not r["ok"]) and r.get("code") == "last_map" and "1" in json.load(open(STATE))["maps"], r)
+r, _ = run("map", "e30=")
+check("operación desconocida se rechaza", not r["ok"], r)
 
 shutil.rmtree(tmp)
 print("\nRESULTADO:", "TODO OK" if not fails else "FALLOS: %s" % fails)

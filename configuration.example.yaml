@@ -4,10 +4,11 @@ shell_command:
   s40_zones_get: python3 /config/scripts/s40_zones.py get
   s40_zones_set: python3 /config/scripts/s40_zones.py set {{ payload }}
   s40_zones_switch: python3 /config/scripts/s40_zones.py switch {{ map_id }}
+  s40_zones_map: python3 /config/scripts/s40_zones.py map {{ payload }}
 
 panel_custom:
   - name: s40-zones-panel
     sidebar_title: S40 Zonas
     sidebar_icon: mdi:vector-rectangle
-    module_url: /local/s40-zones-panel.js?v=2   # sube el número al actualizar el JS
+    module_url: /local/s40-zones-panel.js?v=3   # sube el número al actualizar el JS
     require_admin: true

@@ -43,6 +43,11 @@ const S40 = {
     t = Math.max(0, Math.min(1, t));
     return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
   },
+  STATUS: { 1: 'En reposo', 2: 'Cargando', 3: 'Carga interrumpida', 4: 'Limpiando', 5: 'En pausa', 6: 'Volviendo a la base',
+            8: 'Control remoto', 9: 'En la base (cargado)', 10: 'Construyendo mapa', 15: 'Error', 16: 'Limpiando', 17: 'Fregando',
+            18: 'Mapa en pausa', 21: 'Volviendo a la base (construyendo mapa)' },
+  BUILDING: [10, 18, 21],
+  PARKED: [1, 2, 9],
   snap(v, step) { return step > 0 ? Math.round(v / step) * step : Math.round(v); },
   b64(obj) {
     const bytes = new TextEncoder().encode(JSON.stringify(obj));
@@ -86,6 +91,11 @@ const TEMPLATE = `
   .top select { font:inherit; padding:4px 6px; border-radius:6px; }
   .top button { padding:4px 10px; }
   .mapinfo { display:flex; align-items:center; gap:6px; font-size:14px; margin-right:12px; }
+  .maprow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:4px 0; border-bottom:1px solid var(--divider-color); }
+  .maprow b { flex:1; min-width:90px; }
+  .maprow button, #maps button { padding:4px 8px; font-size:13px; }
+  .tag { font-size:11px; padding:1px 6px; border-radius:8px; background:var(--secondary-background-color); }
+  .tag.warn { background:#ef6c00; color:#fff; }
   .badge { display:inline-block; padding:2px 8px; border-radius:10px; font-size:12px; background:#ef6c00; color:#fff; }
   label.chk { display:flex; gap:6px; align-items:center; font-size:14px; }
   ul { margin:0; padding-left:18px; font-size:13px; }
@@ -112,6 +122,7 @@ const TEMPLATE = `
         <button id="fit">Encuadrar</button>
       </div>
     </div>
+    <div id="maps"></div>
     <div>
       <h3>Robot</h3>
       <div class="row">
@@ -201,6 +212,7 @@ class S40ZonesPanel extends HTMLElement {
     this.sel = null;
     this.map = j.map || { current: null, maps: [] };
     this.loadedMapId = this.map.current;
+    this.status = j.status == null ? this.status : j.status;
   }
   async _reload(fit) {
     if (this.busy) return;
@@ -262,6 +274,7 @@ class S40ZonesPanel extends HTMLElement {
     this.$('reload').disabled = this.busy;
     this.$('dirty').innerHTML = dirty ? '<span class="badge">cambios sin aplicar</span>' : '';
     this._renderMap();
+    this._renderMaps();
     this._renderSel();
     this._draw();
   }
@@ -292,18 +305,84 @@ class S40ZonesPanel extends HTMLElement {
     } catch (e) { this._status('No se pudo cambiar de planta: ' + e.message, 'err'); }
     this._busy(false); this._refresh();
   }
-  // Si el robot cambia solo de mapa mientras el panel está abierto, se detecta al volver a la pestaña.
+  // Si el robot cambia solo de mapa mientras el panel está abierto, se detecta al volver a la pestaña
+  // (y cada 10 s mientras construye un mapa).
   async _checkMap() {
     if (this.busy || document.hidden || !this._hass) return;
     try {
       const j = await this._service('s40_zones_get');
+      this.status = j.status; this.map = j.map || this.map;
       if (j.map && j.map.current !== this.loadedMapId) {
         if (this._isDirty()) {
           this._status('El robot ha cambiado de mapa. Tus cambios son del mapa anterior: descártalos y recarga antes de aplicar nada.', 'err');
-        } else { this._load(j); this._fit(); this._status(`El robot cambió al mapa ${j.map.current}; plano recargado.`); this._refresh(); }
+        } else { this._load(j); this._fit(); this._status(`El robot cambió al mapa ${j.map.current}; plano recargado.`); }
       }
+      this._refresh();
     } catch (e) { /* sin conexión: no se avisa */ }
   }
+  _building() { return S40.BUILDING.includes(this.status); }
+  _parked() { return S40.PARKED.includes(this.status); }
+  _syncPoll() {
+    const need = this._building();
+    if (need && !this._poll) this._poll = setInterval(() => this._checkMap(), 10000);
+    if (!need && this._poll) { clearInterval(this._poll); this._poll = null; }
+  }
+  _renderMaps() {
+    const box = this.$('maps');
+    if (!this.map) { box.innerHTML = ''; return; }
+    const all = [...(this.map.maps || []), ...(this.map.temp || []).map(m => ({ ...m, temp: true }))];
+    const st = S40.STATUS[this.status] || (this.status == null ? '—' : 'estado ' + this.status);
+    const bld = this._building(), parked = this._parked(), temp = (this.map.temp || []).length > 0;
+    const rows = all.map(m => `<div class="maprow"><b>${this._mapName(m)}</b>
+        ${m.temp ? '<span class="tag warn">sin guardar</span>' : ''}${m.id === this.map.current ? '<span class="tag">activo</span>' : ''}
+        ${m.temp ? `<button data-mapop="save" data-id="${m.id}" ${parked ? '' : 'disabled'}>Guardar</button>` : ''}
+        <button data-mapop="rename" data-id="${m.id}" ${parked ? '' : 'disabled'}>Nombrar</button>
+        <button data-mapop="delete" data-id="${m.id}" class="danger" ${parked ? '' : 'disabled'}>Eliminar</button></div>`).join('');
+    box.innerHTML = `<h3>Mapas <span class="muted">· robot: ${st}</span></h3>${rows || '<div class="muted">Sin mapas</div>'}
+      <div class="row" style="margin-top:8px">
+        ${bld ? `<button data-mapop="build_pause" ${this.status === 18 ? 'disabled' : ''}>Pausar</button>
+                 <button data-mapop="build_continue" ${this.status === 10 ? 'disabled' : ''}>Continuar</button>
+                 <button data-mapop="build_stop" class="danger">Terminar y volver a la base</button>`
+              : `<button data-mapop="build_start" ${parked && !temp ? '' : 'disabled'}>Crear mapa nuevo</button>`}
+      </div>${bld ? '<div class="muted" style="margin-top:6px">Construyendo el mapa: no muevas el robot ni le quites la mopa. Esta sección se actualiza sola; al terminar el mapa nuevo quedará activo.</div>' : ''}`;
+    this._syncPoll();
+  }
+  async _mapOp(op, id) {
+    if (this.busy) return;
+    if (this._isDirty()) { this._status('Aplica o descarta los cambios del editor antes de gestionar mapas.', 'err'); return; }
+    const m = this.map && [...this.map.maps, ...this.map.temp].find(x => x.id === id);
+    const nm = m ? this._mapName(m) : '';
+    const data = { op };
+    let msg = 'Enviando orden al robot…';
+    if (op === 'build_start') {
+      if (!confirm('El robot saldrá de la base y recorrerá la casa explorando para construir un mapa nuevo (puede tardar 10-20 min).\n\n• Retira cables y obstáculos y no lo muevas.\n• No retires la mopa ni el depósito mientras trabaja: se pausa.\n• Al terminar, el robot guarda el mapa nuevo solo y lo ACTIVA; para volver al tuyo usa el selector «Planta».\n• Tu mapa actual no se borra.\n\n¿Empezar?')) return;
+      msg = 'Iniciando la construcción del mapa…';
+    } else if (op === 'build_stop') {
+      if (!confirm('Se interrumpe la construcción y el robot vuelve a la base. El mapa parcial puede quedar como mapa nuevo o sin guardar; podrás eliminarlo desde esta sección. ¿Continuar?')) return;
+    } else if (op === 'save') {
+      if (!confirm(`Guardar «${nm}» como mapa definitivo?`)) return;
+      data.map_id = id; msg = 'Guardando el mapa…';
+    } else if (op === 'rename') {
+      const n = prompt(`Nuevo nombre para ${nm} (1-32 caracteres):`, m && m.name || '');
+      if (n == null) return;
+      data.map_id = id; data.name = n.trim(); msg = 'Cambiando el nombre…';
+    } else if (op === 'delete') {
+      if (!confirm(`Se va a ELIMINAR «${nm}» del robot. Esto no se puede deshacer.\n\nSi no hay copia reciente, perderás el mapa y sus zonas.`)) return;
+      const w = prompt('Para confirmar, escribe ELIMINAR en mayúsculas:');
+      if (w !== 'ELIMINAR') { this._status('Eliminación cancelada.'); return; }
+      data.map_id = id; msg = 'Eliminando el mapa…';
+    }
+    this._busy(true, msg);
+    try {
+      const j = await this._service('s40_zones_map', { payload: S40.b64(data) });
+      this._load(j);
+      if (j.map.current !== this.loadedMapId) this._fit();
+      this._status(`Hecho (${op}).` + (j.backup ? ` Copia de zonas: ${j.backup}.` : ''), 'ok');
+      this._fit();
+    } catch (e) { this._status('No se pudo completar la operación: ' + e.message, 'err'); await this._checkMapSilently(); }
+    this._busy(false); this._refresh();
+  }
+  async _checkMapSilently() { try { const j = await this._service('s40_zones_get'); this.status = j.status; this.map = j.map || this.map; } catch (e) {} }
   _label(it) { return (it.kind === 'zone' ? 'Zona ' : 'Pared ') + it.id; }
   _renderSel() {
     const box = this.$('sel');
@@ -558,6 +637,8 @@ class S40ZonesPanel extends HTMLElement {
 // la lista de elementos permite seleccionar con un clic
 S40ZonesPanel.prototype.connectedCallback = function () {
   this.shadowRoot.addEventListener('click', e => {
+    const mb = e.target.closest && e.target.closest('[data-mapop]');
+    if (mb && !mb.disabled) { this._mapOp(mb.dataset.mapop, mb.dataset.id == null ? null : parseInt(mb.dataset.id, 10)); return; }
     const li = e.target.closest && e.target.closest('li[data-i]');
     if (li) { this.sel = this.items[+li.dataset.i]; this._renderSel(); this._draw(); }
   });
