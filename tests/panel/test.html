@@ -1,0 +1,122 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>html,body{margin:0;height:100%;background:#fafafa;--primary-color:#03a9f4;--primary-background-color:#fafafa;--card-background-color:#fff;--secondary-background-color:#e5e5e5;--primary-text-color:#212121;--divider-color:#ddd}</style>
+</head><body>
+<s40-zones-panel style="display:block;width:1100px;height:700px"></s40-zones-panel>
+<pre id="result" style="position:fixed;left:0;top:0;opacity:0"></pre>
+<script src="../../www/s40-zones-panel.js"></script>
+<script>
+const robot = { current: 1, maps: { 1: null, 2: null } };
+const map1 = {
+  areas: [
+    {id:0,attr:0,pts:[-1836,835,-1836,-240,-1336,-240,-1336,835]},
+    {id:1,attr:0,pts:[2285,-281,2285,-781,2784,-781,2784,-281]},
+    {id:2,attr:0,pts:[-99,1269,-99,739,464,739,464,1269]},
+    {id:3,attr:0,pts:[0,0,300,100,600,0,300,-100]}   // rombo: no es rectángulo -> bloqueada
+  ],
+  walls: [{id:0,pts:[-1411,-240,-575,-240]},{id:1,pts:[969,-375,959,120]}]
+};
+robot.maps[1] = map1;
+robot.maps[2] = { areas: [{id:0,attr:0,pts:[1000,1000,1000,0,2000,0,2000,1000]}], walls: [] };
+const snap = () => ({ ok: true, areas: robot.maps[robot.current].areas, walls: robot.maps[robot.current].walls, ts: '2026-12-01 18:50:00',
+  map: { current: robot.current, maps: [{id:1,name:'',temp:false,current:robot.current===1},{id:2,name:'Planta alta',temp:false,current:robot.current===2}] } });
+const calls = [];
+const hass = { connection: { async sendMessagePromise(msg) {
+  calls.push(msg.service);
+  let payload = null;
+  if (msg.service === 's40_zones_set') {
+    payload = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(msg.service_data.payload), c => c.charCodeAt(0))));
+    window.__lastPayload = payload;
+    if (payload.map_id !== robot.current) {
+      const e = { ok: false, code: 'map_changed', error: 'El mapa activo del robot ha cambiado (cargaste el ' + payload.map_id + ', ahora es el ' + robot.current + '). No se ha escrito nada: recarga el editor.' };
+      return { context: {}, response: { stdout: JSON.stringify(e) + '\n', stderr: '', returncode: 1 } };
+    }
+    robot.maps[robot.current].areas = payload.areas; robot.maps[robot.current].walls = payload.walls;
+  }
+  if (msg.service === 's40_zones_switch') {
+    window.__switchCalls = (window.__switchCalls || 0) + 1;
+    robot.current = msg.service_data.map_id;
+  }
+  const body = { ...snap(), verified: true, changed: ['zonas'], backup: 'x.json', switched: true };
+  return { context: {}, response: { stdout: JSON.stringify(body) + '\n', stderr: '', returncode: 0 } };
+}}};
+const panel = document.querySelector('s40-zones-panel');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function fire(type, x, y) {
+  const r = panel.cv.getBoundingClientRect();
+  panel.cv.dispatchEvent(new PointerEvent(type, { clientX: r.left + x, clientY: r.top + y, pointerId: 1, bubbles: true }));
+}
+async function dragWorld(from, to) {
+  const a = panel._toScreen(...from), b = panel._toScreen(...to);
+  fire('pointerdown', ...a); fire('pointermove', (a[0]+b[0])/2, (a[1]+b[1])/2); fire('pointermove', ...b); fire('pointerup', ...b); await sleep(20);
+}
+(async () => {
+  const R = {};
+  panel.panel = {}; panel.narrow = false; panel.hass = hass;
+  await sleep(300);
+  R.loaded = { items: panel.items.length, dirty: panel._isDirty(), locked: panel.items.filter(i => i.locked).map(i => i.kind + i.id) };
+  // 1) mover la zona 2 por su cuerpo 300 mm "hacia abajo" (y negativo)
+  await dragWorld([200, 1000], [200, 700]);
+  const z2 = panel.items.find(i => i.kind === 'zone' && i.id === 2);
+  R.move = { y1: z2.y1, y2: z2.y2, x1: z2.x1, x2: z2.x2, h: Math.abs(z2.y2 - z2.y1), w: Math.abs(z2.x2 - z2.x1), dirty: panel._isDirty() };
+  // 2) redimensionar arrastrando una esquina
+  await dragWorld([z2.x2, Math.min(z2.y1, z2.y2)], [800, 300]);
+  R.resize = { x2: z2.x2, y1: z2.y1, y2: z2.y2 };
+  // 3) crear una pared nueva
+  panel._setTool('wall'); await dragWorld([-1000, 2000], [-200, 2000]);
+  const w = panel.items.find(i => i.kind === 'wall' && i.id === 2);
+  R.newWall = w ? { x1: w.x1, y1: w.y1, x2: w.x2, y2: w.y2 } : null;
+  // 4) crear una zona nueva
+  panel._setTool('zone'); await dragWorld([-2500, 1500], [-2000, 2200]);
+  const nz = panel.items.find(i => i.kind === 'zone' && i.id === 4);
+  R.newZone = nz ? { x1: nz.x1, y1: nz.y1, x2: nz.x2, y2: nz.y2 } : null;
+  // 5) eliminar la pared 0
+  panel.sel = panel.items.find(i => i.kind === 'wall' && i.id === 0); panel._delete();
+  R.afterDelete = { walls: panel.items.filter(i => i.kind === 'wall').map(i => i.id) };
+  // 6) zona bloqueada: no se puede mover
+  const rombo = panel.items.find(i => i.locked); const before = JSON.stringify(rombo);
+  panel._setTool('select'); await dragWorld([300, 0], [900, 500]);
+  R.lockedUnchanged = JSON.stringify(rombo) === before;
+  // 7) inversión de eje Y
+  const ys = panel._toScreen(0, 1000)[1]; panel.$('flip').checked = true; const ys2 = panel._toScreen(0, 1000)[1];
+  R.flip = { normal: Math.round(ys), flipped: Math.round(ys2) }; panel.$('flip').checked = false;
+  // 8) aplicar
+  window.confirm = () => true;
+  panel._fit(); panel._draw();
+  await panel._apply();
+  await sleep(50);
+  R.apply = { calls, dirty: panel._isDirty(), status: panel.$('status').textContent, payloadAreas: window.__lastPayload.areas, payloadWalls: window.__lastPayload.walls };
+  // 9) descartar tras otro cambio
+  panel.sel = panel.items[0]; panel._delete(); const d1 = panel._isDirty(); panel._discard();
+  R.discard = { wasDirty: d1, nowDirty: panel._isDirty() };
+  // ───── varias plantas ─────
+  const mapbox = () => panel.$('mapbox').textContent.replace(/\s+/g, ' ').trim();
+  R.maps = { header: mapbox(), hasSelect: !!panel.$('mapsel'), loadedMapId: panel.loadedMapId };
+  // A) con cambios sin aplicar no deja cambiar de planta
+  panel.sel = panel.items[0]; panel._delete();
+  const switchBefore = window.__switchCalls || 0;
+  await panel._switchMap(2);
+  R.switchBlockedWhenDirty = { calls: (window.__switchCalls || 0) - switchBefore, current: robot.current, status: panel.$('status').textContent };
+  panel._discard();
+  // B) cambio de planta
+  window.confirm = () => true;
+  await panel._switchMap(2);
+  R.switched = { robot: robot.current, loaded: panel.loadedMapId, items: panel.items.length, header: mapbox(), dirty: panel._isDirty() };
+  // C) el robot cambia de planta por su cuenta y el usuario aplica con cambios pendientes
+  panel.sel = panel.items[0]; panel.items[0].x2 += 500; panel._refresh();
+  robot.current = 1;
+  const mapsBefore = JSON.stringify(robot.maps);
+  await panel._apply();
+  R.mapChangedOnApply = { robotUntouched: JSON.stringify(robot.maps) === mapsBefore, stillDirty: panel._isDirty(), status: panel.$('status').textContent, sentMapId: window.__lastPayload.map_id };
+  // D) al volver a la pestaña con cambios pendientes: avisa y no recarga
+  const itemsBefore = JSON.stringify(panel.items);
+  await panel._checkMap();
+  R.checkMapDirty = { itemsKept: JSON.stringify(panel.items) === itemsBefore, status: panel.$('status').textContent };
+  // E) sin cambios pendientes: recarga sola el plano del mapa nuevo
+  panel._discard();
+  await panel._checkMap();
+  R.checkMapClean = { loaded: panel.loadedMapId, items: panel.items.length, status: panel.$('status').textContent };
+  document.getElementById('result').textContent = JSON.stringify(R, null, 1);
+  document.title = 'DONE';
+})().catch(e => { document.getElementById('result').textContent = 'ERROR ' + e.stack; document.title = 'DONE'; });
+</script></body></html>

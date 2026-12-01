@@ -1,0 +1,13 @@
+# Añade este bloque a tu configuration.yaml de Home Assistant (requiere reinicio).
+# Rutas pensadas para Home Assistant en Docker con la configuración montada en /config.
+shell_command:
+  s40_zones_get: python3 /config/scripts/s40_zones.py get
+  s40_zones_set: python3 /config/scripts/s40_zones.py set {{ payload }}
+  s40_zones_switch: python3 /config/scripts/s40_zones.py switch {{ map_id }}
+
+panel_custom:
+  - name: s40-zones-panel
+    sidebar_title: S40 Zonas
+    sidebar_icon: mdi:vector-rectangle
+    module_url: /local/s40-zones-panel.js?v=2   # sube el número al actualizar el JS
+    require_admin: true
